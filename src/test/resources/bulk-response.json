@@ -1,0 +1,12 @@
+{
+  "flags": [
+    {"key": "bool", "value": true, "variant": "on", "reason": "TARGETING_MATCH", "metadata": {"version": "42"}},
+    {"key": "str", "value": "hi", "variant": "a", "reason": "STATIC"},
+    {"key": "int", "value": 3, "variant": "three", "reason": "STATIC"},
+    {"key": "dbl", "value": 1.5, "variant": "x", "reason": "STATIC"},
+    {"key": "obj", "value": {"a": [1, "b"]}, "variant": "x", "reason": "STATIC"},
+    {"key": "nodefault", "reason": "DISABLED"},
+    {"key": "broken", "errorCode": "PARSE_ERROR", "errorDetails": "bad rule"}
+  ],
+  "metadata": {"version": "1700000000"}
+}
