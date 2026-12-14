@@ -23,7 +23,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 internal const val SDK_TYPE = "mobile"
-internal const val SDK_VERSION = "0.0.0"
+internal const val SDK_VERSION = "0.0.0" // x-release-please-version
 private const val TAG = "DynatraceProvider"
 
 /** Fire-and-forget: 5xx and network errors retry with backoff, 4xx drops the batch. */

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.dynatrace.openfeature"
-version = "0.0.0"
+version = "0.0.0" // x-release-please-version
 
 android {
     namespace = "com.dynatrace.openfeature"
