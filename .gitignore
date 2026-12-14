@@ -1,0 +1,13 @@
+.gradle
+.kotlin/
+build
+local.properties
+
+# IntelliJ IDEA / Android Studio
+.idea/
+*.iml
+
+# macOS
+.DS_Store
+.worktrees/
+.claude/settings.json
