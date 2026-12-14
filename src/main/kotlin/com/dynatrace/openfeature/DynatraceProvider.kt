@@ -13,8 +13,15 @@ import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -24,8 +31,10 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlin.concurrent.Volatile
+import kotlin.time.Duration.Companion.seconds
 
 internal const val PROVIDER_NAME = "dynatrace"
+private val SHUTDOWN_TIMEOUT = 10.seconds // a send plus its retries
 
 /**
  * Throws [IllegalArgumentException] for an invalid key, before any network call.
@@ -35,6 +44,8 @@ public class DynatraceProvider internal constructor(
     sdkKey: String,
     options: DynatraceProviderOptions,
     anonymousIdSource: () -> String,
+    private val appBackground: AppBackground,
+    now: () -> Long,
 ) : FeatureProvider {
     /** @param context only its application context is kept, for the persisted anonymous ID. */
     public constructor(
@@ -45,20 +56,36 @@ public class DynatraceProvider internal constructor(
         sdkKey,
         options,
         sharedPreferencesAnonymousId(context.applicationContext),
+        ProcessLifecycleBackground,
+        System::currentTimeMillis,
     )
 
     private val key = SdkKey.parse(sdkKey)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http =
         HttpClient(options.httpClientEngine ?: OkHttp.create()) {
             install(HttpTimeout) { requestTimeoutMillis = options.requestTimeout.inWholeMilliseconds }
         }
     private val ofrep = OfrepClient(http, options.apiOrigin ?: key.ofrepOrigin, key)
+    private val aggregator = DynatraceMetricsAggregator(options.maxCapacity)
+    private val flusher =
+        EvaluationMetricsFlusher(
+            aggregator = aggregator,
+            http = http,
+            url = options.metricsUrl ?: key.metricsUrl,
+            sdkKey = key,
+            scope = scope,
+            flushInterval = options.metricsFlushInterval,
+        )
     private val anonymousId by lazy(anonymousIdSource)
 
     @Volatile
     private var flags: Map<String, FlagResult> = emptyMap()
 
-    override val hooks: List<Hook<*>> = emptyList()
+    @Volatile
+    private var unregisterBackground: (() -> Unit)? = null
+
+    override val hooks: List<Hook<*>> = listOf(DynatraceMetricsHook(aggregator, onFull = { flusher.flush() }, now = now))
 
     override val metadata: ProviderMetadata =
         object : ProviderMetadata {
@@ -66,6 +93,7 @@ public class DynatraceProvider internal constructor(
         }
 
     override suspend fun initialize(initialContext: EvaluationContext?) {
+        unregisterBackground = appBackground.register { flusher.flush() }
         refresh(initialContext)
     }
 
@@ -73,16 +101,27 @@ public class DynatraceProvider internal constructor(
         oldContext: EvaluationContext?,
         newContext: EvaluationContext,
     ) {
+        flusher.flush() // recorded under the old context
         refresh(newContext)
     }
 
     override fun shutdown() {
-        http.close()
+        unregisterBackground?.invoke()
+        unregisterBackground = null
+        flusher.stop()
+        scope.launch {
+            // includes earlier sends still retrying
+            val self = coroutineContext[Job]
+            withTimeoutOrNull(SHUTDOWN_TIMEOUT) { scope.coroutineContext[Job]!!.children.filter { it !== self }.toList().joinAll() }
+            http.close()
+            scope.cancel()
+        }
     }
 
     private suspend fun refresh(context: EvaluationContext?) {
         val result = ofrep.fetch(withContext(Dispatchers.IO) { withIdentity(context) })
         flags = result.flags
+        result.flagSetVersion?.let(flusher::onConfigVersion)
     }
 
     /** anonymousId is the targetingKey fallback (providers.md 1.2). */
