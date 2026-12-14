@@ -1,5 +1,8 @@
 package com.dynatrace.openfeature
 
+import dev.openfeature.kotlin.sdk.FlagEvaluationDetails
+import dev.openfeature.kotlin.sdk.from
+import dev.openfeature.kotlin.sdk.Hook
 import dev.openfeature.kotlin.sdk.ImmutableContext
 import dev.openfeature.kotlin.sdk.Value
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
@@ -9,20 +12,28 @@ import io.ktor.client.engine.mock.toByteArray
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 
 class DynatraceProviderTest {
     private val ofrepBodies = mutableListOf<JsonObject>()
+    private val metricsBodies = mutableListOf<JsonObject>()
+    private val metricsSent = CompletableDeferred<Unit>()
     private var ofrepStatus = HttpStatusCode.OK
+    private val metricsStatuses = ArrayDeque<HttpStatusCode>()
+    private val metricsDelivered = CompletableDeferred<Unit>()
 
     private val engine =
         MockEngine { request ->
@@ -33,15 +44,26 @@ class DynatraceProviderTest {
                     ofrepBodies += body
                     respond(TestFixtures.BULK_RESPONSE, ofrepStatus, headersOf(HttpHeaders.ContentType, "application/json"))
                 }
+                "https://metrics.us.fm.dynatrace.com/v1/metrics" -> {
+                    metricsBodies += body
+                    metricsSent.complete(Unit)
+                    val status = metricsStatuses.removeFirstOrNull() ?: HttpStatusCode.Accepted
+                    if (status.value < 300) metricsDelivered.complete(Unit)
+                    respond("", status)
+                }
                 else -> error("unexpected ${request.url}")
             }
         }
 
+    private var backgroundListener: (() -> Unit)? = null
+
     private fun provider(sdkKey: String = MOBILE_KEY) =
         DynatraceProvider(
             sdkKey,
-            DynatraceProviderOptions(httpClientEngine = engine),
+            DynatraceProviderOptions(httpClientEngine = engine, metricsFlushInterval = Duration.ZERO),
             anonymousIdSource = { "anon-1" },
+            appBackground = { listener -> backgroundListener = listener; { backgroundListener = null } },
+            now = { T0 },
         )
 
     private fun JsonObject.context() = this["context"]!!.jsonObject
@@ -115,5 +137,54 @@ class DynatraceProviderTest {
             val e = assertFailsWith<OpenFeatureError.GeneralError> { provider().initialize(null) }
             assertTrue(e.message.contains("401"))
             assertFalse(e.message.contains(SECRET))
+        }
+
+    @Test
+    fun `context change flushes metrics recorded under the config version, then refetches`() =
+        runBlocking {
+            val p = provider()
+            p.initialize(null)
+            @Suppress("UNCHECKED_CAST")
+            val hook = p.hooks.single() as Hook<Any>
+            val details = FlagEvaluationDetails.from(p.getBooleanEvaluation("bool", false, null), "bool")
+            @Suppress("UNCHECKED_CAST")
+            hook.finallyAfter(hookContext("bool"), details as FlagEvaluationDetails<Any>, emptyMap())
+
+            p.onContextSet(null, ImmutableContext("user-7"))
+            withTimeout(5_000) { metricsSent.await() }
+
+            val payload = metricsBodies.single()
+            assertEquals(JsonPrimitive("1700000000"), payload["version"]) // flag set version
+            assertEquals(JsonPrimitive("42"), payload["evaluations"]!!.jsonArray.single().jsonObject["version"]) // flag version
+            assertEquals(JsonPrimitive("mobile"), payload["sdkType"])
+            assertEquals(2, ofrepBodies.size)
+        }
+
+    @Test
+    fun `app background flushes metrics and shutdown unregisters`() =
+        runBlocking {
+            val p = provider()
+            p.initialize(null)
+            @Suppress("UNCHECKED_CAST")
+            (p.hooks.single() as Hook<Any>).finallyAfter(hookContext("bool"), FlagEvaluationDetails("bool", true, "on", "STATIC"), emptyMap())
+            backgroundListener!!.invoke()
+            withTimeout(5_000) { metricsSent.await() }
+            p.shutdown()
+            assertEquals(null, backgroundListener)
+        }
+
+    @Test
+    fun `shutdown waits for a send that is already retrying`() =
+        runBlocking {
+            metricsStatuses += HttpStatusCode.ServiceUnavailable
+            val p = provider()
+            p.initialize(null)
+            @Suppress("UNCHECKED_CAST")
+            (p.hooks.single() as Hook<Any>).finallyAfter(hookContext("bool"), FlagEvaluationDetails("bool", true, "on", "STATIC"), emptyMap())
+            backgroundListener!!.invoke()
+            withTimeout(5_000) { metricsSent.await() } // 503; retry in 1 s
+            p.shutdown()
+            withTimeout(5_000) { metricsDelivered.await() }
+            assertEquals(2, metricsBodies.size)
         }
 }
