@@ -7,11 +7,13 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * @property apiOrigin bare origin; defaults from the key's geo.
+ * @property disableSSE no live updates: flags change only on init and context change.
  */
 public data class DynatraceProviderOptions(
     val apiOrigin: String? = null,
     val requestTimeout: Duration = 10.seconds,
     val httpClientEngine: HttpClientEngine? = null,
+    val disableSSE: Boolean = false,
 ) {
     init {
         apiOrigin?.let { require(isBareOrigin(it)) { "[DynatraceProvider] apiOrigin must be a bare http(s) origin: $it" } }
